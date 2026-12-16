@@ -1,0 +1,5 @@
+numpy>=1.26
+pillow>=10.0
+opencv-python-headless>=4.9
+onnxruntime>=1.17
+PySide6-Essentials>=6.6
