@@ -16,9 +16,10 @@ from PySide6.QtWidgets import (
 )
 
 from ..core import segment as seg
-from ..core.uvbake import (BakeSettings, BACK_MODES, ReferenceView, bake, build_texel_geometry,
+from ..core import templates as tpl
+from ..core.uvbake import (BakeSettings, BACK_MODES, FIT_MODES, ReferenceView, bake, build_texel_geometry,
                            draw_wireframe, render_view, texel_colors, uv_guide)
-from ..core.vrm import CLOTHING_TYPES, TYPE_NAMES, load_vrm, posed_geometry
+from ..core.vrm import CLOTHING_TYPES, TYPE_NAMES, arm_weights, load_vrm, posed_geometry
 from .widgets import ColorButton, ImageCanvas, LabeledSlider, np_to_qimage
 
 APP_NAME = "Outfit ReWrapper"
@@ -58,20 +59,27 @@ class RefState:
         self.rgb: np.ndarray | None = None
         self.alpha: np.ndarray | None = None
         self.items: list[seg.ClothingItem] = []
-        self.views: dict[int, ReferenceView] = {}
+        self.views: dict = {}
+        self.figure_px: float | None = None     # full-figure height in pixels
+        self.occluders: np.ndarray | None = None
 
-    def view_for(self, idx: int) -> ReferenceView | None:
+    def view_for(self, idx: int, model_height: float | None) -> ReferenceView | None:
         if self.rgb is None or not (0 <= idx < len(self.items)):
             return None
         it = self.items[idx]
-        v = self.views.get(id(it))
+        ppm = self.figure_px / model_height if (self.figure_px and model_height) else None
+        key = (id(it), round(ppm or 0, 3))
+        v = self.views.get(key)
         if v is None:
-            v = ReferenceView(self.rgb, it.mask)
-            self.views[id(it)] = v
+            if len(self.views) > 16:
+                self.views.clear()
+            v = ReferenceView(self.rgb, it.mask, self.occluders, ppm)
+            self.views[key] = v
         return v
 
     def invalidate(self, item):
-        self.views.pop(id(item), None)
+        for k in [k for k in self.views if k[0] == id(item)]:
+            self.views.pop(k, None)
 
 
 def load_image_rgb(path):
@@ -106,7 +114,10 @@ class MainWindow(QMainWindow):
         self.segmenter = None
         self.front = RefState()
         self.back = RefState()
-        self.model = None
+        self.model = None          # model of the selected garment (user VRM or built-in pack)
+        self.user_model = None     # the .vrm the user opened
+        self.packs: dict = {}
+        self.template_entries = tpl.list_templates()
         self.geom_cache: dict = {}
         self.preview_geoms: dict = {}
         self.preview_arm = None
@@ -120,7 +131,10 @@ class MainWindow(QMainWindow):
 
         self._build_ui()
         self._build_menu()
-        self.statusBar().showMessage("Start by opening a reference image of an outfit and your VRoid model (.vrm).")
+        self._fill_materials()
+        self.statusBar().showMessage(
+            f"Open a reference image of an outfit. {len(self.template_entries)} real VRoid garments are built in; "
+            "you can also open your own VRoid model (.vrm).")
 
     # ------------------------------------------------------------------ UI
     def _build_menu(self):
@@ -206,9 +220,10 @@ class MainWindow(QMainWindow):
         w = QWidget(); lay = QVBoxLayout(w)
         lay.addWidget(QLabel("<b>2 · VRoid clothing UV</b>"))
         row = QHBoxLayout()
-        b = QPushButton("Open VRoid model (.vrm)…"); b.clicked.connect(self.open_vrm)
+        b = QPushButton("Add my VRoid model (.vrm)…"); b.clicked.connect(self.open_vrm)
+        b.setToolTip("Optional: use the exact garments your own character wears (export from VRoid Studio as VRM)")
         row.addWidget(b)
-        self.vrm_label = QLabel("No model loaded"); self.vrm_label.setWordWrap(True)
+        self.vrm_label = QLabel("Using the built-in library of VRoid garments."); self.vrm_label.setWordWrap(True)
         row.addWidget(self.vrm_label, 1)
         lay.addLayout(row)
         form = QFormLayout()
@@ -220,7 +235,7 @@ class MainWindow(QMainWindow):
         self.mat_combo = QComboBox()
         self.mat_combo.currentIndexChanged.connect(self._material_changed)
         self.mat_combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
-        form.addRow("VRoid item / material:", self.mat_combo)
+        form.addRow("VRoid garment (UV layout):", self.mat_combo)
         self.size_combo = QComboBox()
         for label, f in [("Same as VRoid texture", 1.0), ("Half size", 0.5), ("Double size", 2.0)]:
             self.size_combo.addItem(label, f)
@@ -238,7 +253,10 @@ class MainWindow(QMainWindow):
         r = QHBoxLayout()
         self.wire_cb = QCheckBox("Show UV wireframe"); self.wire_cb.setChecked(True); self.wire_cb.toggled.connect(self._refresh_uv_view)
         self.orig_cb = QCheckBox("Show original VRoid texture"); self.orig_cb.toggled.connect(self._refresh_uv_view)
-        r.addWidget(self.wire_cb); r.addWidget(self.orig_cb); r.addStretch(1)
+        self.others_cb = QCheckBox("On model: show the other clothes")
+        self.others_cb.setToolTip("Show the rest of the template model's outfit in the on-model views")
+        self.others_cb.toggled.connect(lambda _: self.model_timer.start())
+        r.addWidget(self.wire_cb); r.addWidget(self.orig_cb); r.addWidget(self.others_cb); r.addStretch(1)
         uvl.addLayout(r)
         self.view_tabs.addTab(uvw, "UV texture")
         self.front_view = ImageCanvas(); self.back_view = ImageCanvas()
@@ -270,24 +288,36 @@ class MainWindow(QMainWindow):
             self.back_combo.addItem(v, k)
         self.back_combo.currentIndexChanged.connect(self._settings_changed)
         brow = QHBoxLayout(); brow.addWidget(QLabel("Back side:")); brow.addWidget(self.back_combo, 1)
-        self.clip_cb = QCheckBox("Only paint where the item covers the body")
-        self.clip_cb.setToolTip("Use for items painted on the body texture (tights, socks, underwear) or cropped tops.")
+        self.fit_combo = QComboBox()
+        for k, v in FIT_MODES.items():
+            self.fit_combo.addItem(v, k)
+        self.fit_combo.currentIndexChanged.connect(self._settings_changed)
+        frow = QHBoxLayout(); frow.addWidget(QLabel("Fit:")); frow.addWidget(self.fit_combo, 1)
+        self.clip_cb = QCheckBox("Cut garment to the reference's shape (length, sleeves)")
+        self.clip_cb.setChecked(True)
+        self.clip_cb.setToolTip("VRoid shapes clothing with texture transparency: parts the reference item\n"
+                                "doesn't cover become transparent (e.g. a long coat template becomes a short jacket).")
         self.clip_cb.toggled.connect(self._settings_changed)
         group("Scale & placement", [
+            frow,
             slider("scale", "Scale", 0.3, 3.0, 1.0, 0.01),
             slider("stretch_x", "Width stretch", 0.3, 3.0, 1.0, 0.01),
             slider("offset_x", "Offset X", -1.0, 1.0, 0.0, 0.005, 3),
             slider("offset_y", "Offset Y", -1.0, 1.0, 0.0, 0.005, 3),
-            slider("arm_angle", "Arm angle", 0, 85, 60, 1, 0, "°",
+            slider("arm_angle", "Arm angle", 0, 85, 70, 1, 0, "°",
                    "Lowers the model's T-pose arms to match the pose in your reference so sleeves line up."),
             brow,
             slider("side_blend", "Front/back blend", 0.02, 0.8, 0.3, 0.01),
             self.clip_cb,
+            slider("shape_margin", "Shape margin", 0, 0.15, 0.03, 0.005, 3,
+                   tip="Grows the cut-out shape slightly so edges don't fray"),
         ])
         group("Reference clean-up", [
             slider("flatten", "Remove drawn shading", 0, 1, 0, 0.01, tip="Evens out light/shadow painted into the reference"),
             slider("palette", "Simplify colours", 0, 16, 0, 1, 0, tip="0 = off. Reduces to N flat colours (anime / cel look)"),
             slider("detail_blur", "Soften details", 0, 1, 0, 0.01),
+            slider("fabric_scale", "Fabric pattern scale", 0.25, 4, 1, 0.01,
+                   tip="Size of the fabric pattern used for the sides, back and hidden areas"),
         ])
         self.tint_btn = ColorButton((255, 220, 220)); self.tint_btn.colorChanged.connect(self._settings_changed)
         trow = QHBoxLayout(); trow.addWidget(QLabel("Tint colour")); trow.addStretch(1); trow.addWidget(self.tint_btn)
@@ -300,7 +330,7 @@ class MainWindow(QMainWindow):
             slider("tint_amount", "Tint amount", 0, 1, 0, 0.01),
         ])
         group("Shading", [
-            slider("vroid_shading", "VRoid fold shading", 0, 1, 0.6, 0.01,
+            slider("vroid_shading", "VRoid fold shading", 0, 1, 0.5, 0.01,
                    tip="Keeps the folds/seams painted in the original VRoid texture"),
             slider("light_strength", "Baked light", 0, 1, 0, 0.01, tip="Adds soft lighting from the 3D shape"),
             slider("light_azimuth", "Light direction", -180, 180, 30, 1, 0, "°"),
@@ -408,6 +438,7 @@ class MainWindow(QMainWindow):
             return
         st = self.back if back else self.front
         st.path, st.rgb, st.alpha, st.items, st.views = path, rgb, alpha, [], {}
+        st.figure_px, st.occluders = None, None
         self.ref_tabs.setCurrentIndex(1 if back else 0)
         self._cur_canvas().set_image(rgb, fit=True)
         self._refresh_items()
@@ -455,8 +486,9 @@ class MainWindow(QMainWindow):
             return seg.detect_items(rgb, segm)
 
         def done(res):
-            items, _ = res
+            items, lab = res
             st.items, st.views = items, {}
+            st.figure_px, st.occluders = seg.figure_info(lab)
             self._refresh_items()
             if back:
                 self._match_back_item()
@@ -611,8 +643,7 @@ class MainWindow(QMainWindow):
 
     def _load_vrm_path(self, p):
         def done(model):
-            self.model = model
-            self.geom_cache.clear(); self.preview_geoms.clear(); self.preview_arm = None
+            self.user_model = model
             cl = model.clothing()
             cats = sorted({TYPE_NAMES[m.category] for m in cl if m.category})
             self.vrm_label.setText(f"<b>{os.path.basename(p)}</b> (VRM {model.vrm_version}) – "
@@ -632,30 +663,55 @@ class MainWindow(QMainWindow):
         self._fill_materials()
 
     def _fill_materials(self):
+        """Garments of the chosen type: the user's own model first, then the
+        built-in library of real VRoid garments."""
+        cat = self.type_combo.currentData()
+        prev = self.mat_combo.currentData()
+        if cat != getattr(self, "_last_cat", None):
+            # garments VRoid shapes with transparency get cut to the reference's outline;
+            # shoes/accessories keep their full mesh (pose differences would punch holes)
+            self._last_cat = cat
+            self.clip_cb.blockSignals(True)
+            self.clip_cb.setChecked(cat in ("tops", "bottoms", "onepiece", "socks", "inner", "body", "other"))
+            self.clip_cb.blockSignals(False)
         self.mat_combo.blockSignals(True)
         self.mat_combo.clear()
-        if self.model:
-            cat = self.type_combo.currentData()
-            mats = self.model.by_category(cat)
-            for m in mats:
-                self.mat_combo.addItem(m.name, m.index)
-            if not mats:
-                self.mat_combo.addItem(f"(model has no {TYPE_NAMES[cat]} – showing all)", -1)
-                for m in self.model.materials:
-                    self.mat_combo.addItem(m.display_name, m.index)
-                if self.mat_combo.count() > 1:
-                    self.mat_combo.setCurrentIndex(0)
+        if self.user_model:
+            for m in self.user_model.by_category(cat):
+                self.mat_combo.addItem(f"Your model: {m.name}", ("vrm", "", m.index))
+        for e in self.template_entries:
+            if e.category == cat:
+                self.mat_combo.addItem(f"Built-in: {tpl.entry_title(e)}", ("tpl", e.pack_path, e.material_index))
+        if self.mat_combo.count() == 0:
+            self.mat_combo.addItem(f"(no built-in {TYPE_NAMES[cat]} – open your VRoid model that wears one)", None)
+            if self.user_model:
+                for m in self.user_model.materials:
+                    self.mat_combo.addItem(f"Your model: {m.display_name}", ("vrm", "", m.index))
+        i = self.mat_combo.findData(prev)
+        self.mat_combo.setCurrentIndex(i if i >= 0 else 0)
         self.mat_combo.blockSignals(False)
-        self.clip_cb.blockSignals(True)
-        self.clip_cb.setChecked(self.type_combo.currentData() in ("body", "socks", "inner"))
-        self.clip_cb.blockSignals(False)
         self._material_changed()
 
     def _material(self):
-        if not self.model:
+        d = self.mat_combo.currentData()
+        if not d:
+            self._set_model(None)
             return None
-        idx = self.mat_combo.currentData()
-        return next((m for m in self.model.materials if m.index == idx), None)
+        kind, path, idx = d
+        if kind == "vrm":
+            model = self.user_model
+        else:
+            model = self.packs.get(path)
+            if model is None:
+                model = tpl.load_pack(path)
+                self.packs[path] = model
+        self._set_model(model)
+        return next((m for m in model.materials if m.index == idx), None) if model else None
+
+    def _set_model(self, model):
+        if model is not self.model:
+            self.model = model
+            self.geom_cache.clear(); self.preview_geoms.clear(); self.preview_arm = None
 
     def _material_changed(self, *_):
         self._update_size_label()
@@ -677,7 +733,8 @@ class MainWindow(QMainWindow):
             v = w.value()
             setattr(s, k, int(round(v)) if k in ("palette", "padding") else v)
         s.back_mode = self.back_combo.currentData()
-        s.clip_to_item = self.clip_cb.isChecked()
+        s.cut_to_shape = self.clip_cb.isChecked()
+        s.fit = self.fit_combo.currentData()
         s.tint = self.tint_btn.color()
         s.background = self.bg_combo.currentData()
         s.background_color = self.bg_color.color()
@@ -687,6 +744,8 @@ class MainWindow(QMainWindow):
         for w in self.sl.values():
             w.blockSignals(True); w.reset(); w.blockSignals(False)
         self.back_combo.setCurrentIndex(0)
+        self.fit_combo.setCurrentIndex(0)
+        self.clip_cb.setChecked(True)
         self._schedule()
 
     def _settings_changed(self, *_):
@@ -697,21 +756,22 @@ class MainWindow(QMainWindow):
 
     # --------------------------------------------------------- baking
     def _geom(self, mat, w, h, arm):
-        key = (mat.index, w, h, round(arm, 1))
+        key = (id(self.model), mat.index, w, h, round(arm, 1))
         g = self.geom_cache.get(key)
         if g is None:
             if len(self.geom_cache) > 8:
                 self.geom_cache.clear()
             p, n = posed_geometry(self.model, mat, arm)
-            g = build_texel_geometry(mat.uv, p, n, w, h)
+            g = build_texel_geometry(mat.uv, p, n, w, h, arm_weights(self.model, mat))
             self.geom_cache[key] = g
         return g
 
     def _inputs(self):
         mat = self._material()
         fi = getattr(self, "selected_front", -1)
-        fv = self.front.view_for(fi)
-        bv = self.back.view_for(getattr(self, "selected_back", -1)) if self.back.items else None
+        H = self.model.height if self.model else None
+        fv = self.front.view_for(fi, H)
+        bv = self.back.view_for(getattr(self, "selected_back", -1), H) if self.back.items else None
         return mat, fv, bv
 
     def update_preview(self):
@@ -756,7 +816,10 @@ class MainWindow(QMainWindow):
         self.uv_canvas.set_overlay(draw_wireframe(mat.uv, pw, ph, (0, 200, 255, 255)) if self.wire_cb.isChecked() else None, 0.7)
 
     def update_model_view(self):
-        if not self.model or self.view_tabs.currentIndex() == 0:
+        if self.view_tabs.currentIndex() == 0:
+            return
+        mat = self._material()
+        if not self.model:
             return
         s = self.current_settings()
         arm = round(s.arm_angle, 0)
@@ -766,23 +829,24 @@ class MainWindow(QMainWindow):
                 w, h = m.texture_size
                 f = min(1.0, 768 / max(w, h))
                 p, n = posed_geometry(self.model, m, arm)
-                self.preview_geoms[m.index] = build_texel_geometry(m.uv, p, n, max(32, int(w * f)), max(32, int(h * f)))
+                # left and right halves separately: VRoid often mirrors both sides onto one UV island
+                side = p[:, :, 0].mean(1) >= 0
+                self.preview_geoms[m.index] = [build_texel_geometry(m.uv[sel], p[sel], n[sel], max(32, int(w * f)), max(32, int(h * f)))
+                                               for sel in (side, ~side) if sel.any()]
             self.preview_arm = arm
-        mat = self._material()
         parts = []
         for m in self.model.materials:
-            g = self.preview_geoms[m.index]
+            geoms = self.preview_geoms[m.index]
             if mat is not None and m.index == mat.index and self.last_bake is not None:
-                tex = self.last_bake
-                if s.background == "transparent" and m.texture is not None:
-                    o = cv2.resize(np.array(m.texture.convert("RGBA")), (tex.shape[1], tex.shape[0]))
-                    a = tex[..., 3:4].astype(np.float32) / 255
-                    tex = np.concatenate([(tex[..., :3] * a + o[..., :3] * (1 - a)).astype(np.uint8), o[..., 3:]], 2)
+                tex = self.last_bake          # transparent texels = invisible, as in VRoid
+            elif (m.category not in (None, "body") and mat is not None and m.index != mat.index
+                  and not self.others_cb.isChecked()):
+                continue
             elif m.texture is not None:
                 tex = np.array(m.texture.convert("RGBA"))
             else:
                 tex = np.full((8, 8, 4), 200, np.uint8)
-            parts.append((g, texel_colors(g, tex)))
+            parts.extend((g, texel_colors(g, tex, keep_alpha=True)) for g in geoms)
         if self.view_tabs.currentIndex() == 1:
             self.front_view.set_image(render_view(parts, self.model.front_sign, (520, 820)))
         else:
@@ -809,7 +873,7 @@ class MainWindow(QMainWindow):
 
         def work():
             p_, n_ = posed_geometry(model, mat, s.arm_angle)
-            g = build_texel_geometry(mat.uv, p_, n_, W, H)
+            g = build_texel_geometry(mat.uv, p_, n_, W, H, arm_weights(model, mat))
             out = bake(g, model.front_sign, fv, bv, s, orig)
             Image.fromarray(out, "RGBA").save(p, optimize=False)
             return p
@@ -840,18 +904,21 @@ class MainWindow(QMainWindow):
 
 
 HELP_TEXT = """\
-1. Export your character from VRoid Studio as .vrm, wearing the clothing type you want to texture
-   (Tops, Bottoms, One-piece, Shoes, Accessories…). Leave “Reduce materials / texture atlas” OFF.
-   The UV layout is read from this file, so it matches VRoid exactly.
+1. Open a front reference image of the outfit (optionally a back view too). The app scans it and lists
+   the clothing items it finds. Use Brush +/− to fix an item's outline (hair, hands, bags in front of
+   it), “Split by colour” to separate layered garments, or “New item (box)” for anything it missed.
+   A full-body picture (head to feet) gives the most accurate pattern scale.
 
-2. Open a front reference image of the outfit (and optionally a back view). The app scans it and
-   lists the clothing items it finds. Use Brush +/− to fix an item's outline, “Split by colour” to
-   separate layered garments, or “New item (box)” to add something it missed.
+2. Pick the item, the clothing type, and the VRoid garment whose UV layout to use:
+   • Built-in: real garments extracted from VRoid's own sample models.
+   • Your model: open a .vrm exported from VRoid Studio to use the exact garments your character
+     wears (export with “Reduce materials / texture atlas” OFF – it re-packs the UVs).
 
-3. Select an item, check the VRoid clothing type and material, and tweak scale, placement, colours
-   and shading. Use the “On model” tabs to check the result on your character.
+3. Adjust scale, placement, colours and shading and check the “On model” tabs.
+   VRoid shapes clothing with transparency: with “Cut garment to the reference's shape” on, parts the
+   reference item doesn't cover (longer hems, sleeves) become transparent, just like in VRoid.
 
-4. Export the PNG. In VRoid Studio open the same clothing item → Edit texture → add a layer from
-   the image (Import) and pick the exported file. Transparent export keeps VRoid's own layers
-   visible under yours; “Over the original VRoid texture” gives a complete replacement.
+4. Export the PNG. In VRoid Studio select the same garment (same template) → Edit texture → add a
+   layer and import the PNG, then hide the default layers underneath so the transparent cut-outs
+   take effect. “Over the original VRoid texture” exports a complete opaque texture instead.
 """

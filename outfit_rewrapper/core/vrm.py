@@ -22,7 +22,7 @@ from PIL import Image
 CLOTHING_TYPES: list[tuple[str, str, str]] = [
     ("tops", "Tops", r"tops"),
     ("bottoms", "Bottoms", r"bottoms"),
-    ("onepiece", "One-piece", r"one[\s_-]?piece"),
+    ("onepiece", "One-piece", r"one[\s_-]?pi?e?ce"),
     ("shoes", "Shoes", r"shoes"),
     ("socks", "Socks / Legwear", r"socks|legwear|tights|stocking"),
     ("gloves", "Gloves", r"glove"),
@@ -80,6 +80,12 @@ class VrmModel:
     skin_joints: dict[int, list[int]] = field(default_factory=dict)
     skin_ibm: dict[int, np.ndarray] = field(default_factory=dict)
     human_bones: dict[str, int] = field(default_factory=dict)
+
+    @property
+    def height(self) -> float:
+        """Standing height of the model (feet to top of head/hair) in metres."""
+        ys = np.concatenate([m.pos[..., 1].ravel() for m in self.materials]) if self.materials else np.zeros(2)
+        return float(np.percentile(ys, 99.9) - ys.min())
 
     def clothing(self) -> list[MaterialMesh]:
         return [m for m in self.materials if m.category is not None]
@@ -310,6 +316,37 @@ def _subtree(model, root):
     return out
 
 
+def _arm_nodes(model, side):
+    """The upper-arm subtree plus VRoid's sleeve helper bones (J_Aim_*/J_Sec_*
+    under the shoulder) that sit at or beyond the shoulder joint."""
+    ua = model.human_bones.get(f"{side}UpperArm")
+    if ua is None:
+        return set()
+    pivot = model.node_world[ua][:3, 3]
+    la = model.human_bones.get(f"{side}LowerArm") or model.human_bones.get(f"{side}Hand")
+    dx = (model.node_world[la][0, 3] - pivot[0]) if la is not None else (np.sign(pivot[0]) or 1.0)
+    targets = set(_subtree(model, ua))
+    sh = model.human_bones.get(f"{side}Shoulder")
+    if sh is not None:
+        for n in _subtree(model, sh):
+            if n != sh and (model.node_world[n][0, 3] - pivot[0]) * np.sign(dx) > -0.02:
+                targets.add(n)
+    return targets
+
+
+def arm_weights(model: "VrmModel", mat: "MaterialMesh") -> np.ndarray:
+    """(T,3) how strongly each vertex follows the arms (1 = sleeve, 0 = body)."""
+    if mat.joints is None or model.node_world is None:
+        return np.zeros(mat.uv.shape[:2], np.float32)
+    arm = np.zeros(len(model.node_world), np.float32)
+    for side in ("left", "right"):
+        for n in _arm_nodes(model, side):
+            arm[n] = 1.0
+    W = mat.weights.astype(np.float32)
+    W = W / np.maximum(W.sum(-1, keepdims=True), 1e-9)
+    return (arm[mat.joints] * W).sum(-1).astype(np.float32)
+
+
 def _rot_about(pivot, axis, angle):
     axis = axis / np.linalg.norm(axis)
     c, s = np.cos(angle), np.sin(angle)
@@ -339,14 +376,7 @@ def posed_geometry(model: VrmModel, mat: MaterialMesh, arm_down_deg: float):
         # rotating about Z by -theta moves +X downward, by +theta moves -X downward
         ang = np.radians(arm_down_deg) * (-1.0 if dx > 0 else 1.0)
         R = _rot_about(pivot, np.array([0.0, 0.0, 1.0]), ang)
-        # the upper-arm subtree plus VRoid's sleeve helper bones (J_Aim_*/J_Sec_*
-        # under the shoulder) that sit at or beyond the shoulder joint
-        targets = set(_subtree(model, ua))
-        sh = model.human_bones.get(f"{side}Shoulder")
-        if sh is not None:
-            for n in _subtree(model, sh):
-                if n != sh and (model.node_world[n][0, 3] - pivot[0]) * np.sign(dx) > -0.02:
-                    targets.add(n)
+        targets = _arm_nodes(model, side)
         for n in targets:
             world[n] = R @ world[n]
     skin = getattr(mat, "skin_index", None)

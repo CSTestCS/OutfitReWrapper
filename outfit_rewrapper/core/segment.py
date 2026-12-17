@@ -202,3 +202,26 @@ def split_by_color(rgb: np.ndarray, item: ClothingItem, k: int) -> list[Clothing
         out.append(ClothingItem(f"{item.name} – part {i + 1}", item.suggested_type, mi, "split", mean_color(rgb, mi)))
     out.sort(key=lambda it: -it.mask.sum())
     return out or [item]
+
+
+def figure_info(lab: np.ndarray | None):
+    """From the detector's label map: (figure height in px or None, occluder mask).
+
+    The height is only returned when the whole figure (head to feet) is in the
+    picture, so it can be used as a reliable scale reference."""
+    if lab is None:
+        return None, None
+    person = (lab != 0) & (lab != LABELS.index("Bag"))
+    person = _clean(person, 0.002)
+    occl = np.isin(lab, [LABELS.index(n) for n in ("Hair", "Bag", "Sunglasses", "Scarf")])
+    ys = np.nonzero(person.any(1))[0]
+    if len(ys) == 0:
+        return None, occl
+    has_head = np.isin(lab, [LABELS.index("Hair"), LABELS.index("Face"), LABELS.index("Hat")]).sum() > 0.001 * lab.size
+    feet = np.isin(lab, [LABELS.index("Left-shoe"), LABELS.index("Right-shoe")])
+    legs = np.isin(lab, [LABELS.index("Left-leg"), LABELS.index("Right-leg")])
+    h = lab.shape[0]
+    rows = np.nonzero(person.sum(1) > max(2, 0.002 * lab.shape[1]))[0]
+    top, bot = rows.min(), rows.max()
+    full = has_head and (feet.sum() > 0.0005 * lab.size or (legs.any() and bot < h - 3)) and top > 0
+    return (float(bot - top + 1) if full else None), occl

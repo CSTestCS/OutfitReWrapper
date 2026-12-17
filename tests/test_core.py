@@ -116,3 +116,105 @@ def test_real_vroid_model(sample_vrm):
     assert p[..., 0].max() < tops.pos[..., 0].max() - 0.03
     img = render_view([(g, texel_colors(g, tex))], m.front_sign, (100, 160))
     assert img.shape == (160, 100, 3)
+
+
+# ---------------------------------------------------------------- new pipeline
+from outfit_rewrapper.core.templates import list_templates, load_pack  # noqa: E402
+from outfit_rewrapper.core.uvbake import fold_shading, make_seamless  # noqa: E402
+from outfit_rewrapper.core.vrm import arm_weights  # noqa: E402
+
+
+def tall_quad(h=2.0):
+    uv = np.array([[[0.1, 0.1], [0.9, 0.1], [0.1, 0.9]], [[0.9, 0.1], [0.9, 0.9], [0.1, 0.9]]], np.float32)
+    pos = np.array([[[-0.5, h, 0], [0.5, h, 0], [-0.5, 0, 0]], [[0.5, h, 0], [0.5, 0, 0], [-0.5, 0, 0]]], np.float32)
+    nrm = np.zeros_like(pos); nrm[..., 2] = 1
+    return uv, pos, nrm
+
+
+def test_cut_to_shape_makes_uncovered_part_transparent():
+    # garment is 2 m tall, the reference item only covers the top 1 m (100 px/m)
+    uv, pos, nrm = tall_quad()
+    g = build_texel_geometry(uv, pos, nrm, 128, 128)
+    ref = np.full((300, 200, 3), 230, np.uint8)
+    mask = np.zeros((300, 200), bool)
+    mask[20:120, 50:150] = True
+    ref[mask] = (200, 30, 30)
+    view = ReferenceView(ref, mask, None, px_per_m=100.0)
+    out = bake(g, 1.0, view, None, BakeSettings(vroid_shading=0, padding=0, shape_margin=0), None)
+    assert out[25, 64, 3] == 255 and out[25, 64, 0] > 150       # top of garment: painted red
+    assert out[110, 64, 3] == 0                                   # bottom: cut away
+    keep = bake(g, 1.0, view, None, BakeSettings(vroid_shading=0, padding=0, cut_to_shape=False), None)
+    assert keep[110, 64, 3] == 255 and keep[110, 64, 0] > 150    # not cut: fabric fill continues
+
+
+def test_body_fit_keeps_pattern_scale():
+    uv, pos, nrm = tall_quad(1.0)
+    g = build_texel_geometry(uv, pos, nrm, 200, 200)
+    ref = np.zeros((400, 400, 3), np.uint8)
+    ref[:, :, 0] = ((np.arange(400) // 10) % 2 * 255)[None, :]     # 10 px stripes
+    mask = np.zeros((400, 400), bool); mask[100:300, 100:300] = True
+    view = ReferenceView(ref, mask, None, px_per_m=200.0)            # 0.05 m stripes
+    out = bake(g, 1.0, view, None, BakeSettings(vroid_shading=0, padding=0, cut_to_shape=False), None)
+    row = out[100, 20:180, 0] > 128
+    changes = np.count_nonzero(row[1:] != row[:-1])
+    # 1 m wide garment over 160 texels -> 0.05 m stripes = 8 texels -> ~19 changes
+    assert 14 <= changes <= 24
+
+
+def test_fold_shading_does_not_darken_dark_garments():
+    uv, pos, nrm = quad()
+    g = build_texel_geometry(uv, pos, nrm, 128, 128)
+    dark = np.full((128, 128, 4), 25, np.uint8); dark[..., 3] = 255
+    f = fold_shading(dark, g)
+    assert abs(float(np.median(f)) - 1.0) < 0.05
+
+
+def test_seamless_tile_wraps():
+    rng = np.random.default_rng(0)
+    p = cv2_blur(rng.random((60, 80, 3)).astype(np.float32) * 255)
+    t = make_seamless(p)
+    edge = np.abs(t[0] - t[-1]).mean() + np.abs(t[:, 0] - t[:, -1]).mean()
+    inner = np.abs(t[30] - t[29]).mean() + np.abs(t[:, 40] - t[:, 39]).mean()
+    assert edge < 3 * inner + 1
+
+
+def cv2_blur(a):
+    import cv2
+    return cv2.GaussianBlur(a, (0, 0), 3)
+
+
+def test_builtin_template_library():
+    entries = list_templates()
+    cats = {e.category for e in entries}
+    assert {"tops", "bottoms", "onepiece", "shoes", "accessory"} <= cats
+    assert len(entries) >= 15
+    checked = []
+    for path in sorted({e.pack_path for e in entries}):
+        m = load_pack(path)
+        assert m.height > 1.0
+        for e in [e for e in entries if e.pack_path == path]:
+            mat = next(x for x in m.materials if x.index == e.material_index)
+            # everything VRoid painted (opaque) in its own texture must lie on the
+            # UV islands we rasterise (VRoid hides unused parts with alpha, so the
+            # converse does not hold)
+            g = build_texel_geometry(mat.uv, mat.pos, mat.nrm, *mat.texture.size)
+            tex = np.array(mat.texture)
+            opaque = tex[..., 3] > 200
+            if opaque.mean() > 0.97:          # texture without transparency: nothing to compare
+                continue
+            import cv2
+            k = max(5, mat.texture.size[0] // 32 | 1)          # VRoid pads its textures past the islands
+            islands = cv2.dilate(g.valid.astype(np.uint8), np.ones((k, k), np.uint8)) > 0
+            checked.append(mat.name)
+            assert islands[opaque].mean() > 0.97, (path, mat.name, islands[opaque].mean())
+    assert len(checked) >= 8, checked
+
+
+def test_sleeves_follow_arm_bones():
+    entries = [e for e in list_templates() if e.category == "tops"]
+    m = load_pack(entries[0].pack_path)
+    tops = next(x for x in m.materials if x.index == entries[0].material_index)
+    aw = arm_weights(m, tops)
+    x = np.abs(tops.pos[..., 0])
+    assert aw[x > np.percentile(x, 97)].mean() > 0.7      # sleeve ends
+    assert aw[x < 0.05].mean() < 0.2                      # centre of the torso

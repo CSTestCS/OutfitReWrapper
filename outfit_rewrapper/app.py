@@ -42,6 +42,12 @@ def selftest() -> int:
     out = bake(g, 1.0, ReferenceView(ref, m), None, BakeSettings(vroid_shading=0), None)
     assert out[32, 12, 0] > 200 and out[32, 52, 2] > 200, "projection check failed"
     print("bake ok")
+    from outfit_rewrapper.core.templates import list_templates, load_pack
+    entries = list_templates()
+    cats = sorted({e.category for e in entries})
+    assert len(entries) >= 15, "built-in VRoid garment library missing"
+    m = load_pack(entries[0].pack_path)
+    print(f"templates ok: {len(entries)} garments ({', '.join(cats)}), model height {m.height:.2f} m")
     from PySide6.QtWidgets import QApplication  # noqa: F401  (Qt plugins load)
     print("SELFTEST OK")
     return 0

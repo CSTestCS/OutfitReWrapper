@@ -1,7 +1,8 @@
 # PyInstaller spec – build with:  pyinstaller OutfitReWrapper.spec
 import os
 
-datas = [("outfit_rewrapper/assets", "outfit_rewrapper/assets")]
+datas = [("outfit_rewrapper/assets", "outfit_rewrapper/assets"),
+         ("outfit_rewrapper/templates", "outfit_rewrapper/templates")]
 model = "outfit_rewrapper/models/segformer_b2_clothes_quantized.onnx"
 if os.path.exists(model):
     datas.append((model, "outfit_rewrapper/models"))
